@@ -35,6 +35,13 @@ export interface DnsRecord {
   type: string;
 }
 
+export interface OrganizationHook {
+  id: string;
+  event: string;
+  disabled: boolean;
+  data?: { url?: string };
+}
+
 export class NetlifyApi {
   constructor(private readonly token: string) {}
 
@@ -73,6 +80,24 @@ export class NetlifyApi {
       page += 1;
     }
     return all;
+  }
+
+  /** GET /sites/{id} — one site. */
+  async getSite(siteId: string): Promise<NetlifySite> {
+    const res = await this.request(`/sites/${siteId}`);
+    return (await res.json()) as NetlifySite;
+  }
+
+  /** GET /organizations/{id}/hooks — the organization's outgoing webhooks. */
+  async listOrganizationHooks(organizationId: string): Promise<OrganizationHook[]> {
+    const res = await this.request(`/organizations/${organizationId}/hooks`);
+    return (await res.json()) as OrganizationHook[];
+  }
+
+  /** POST /organizations/hooks/{id}/enable — turn a hook back on after Netlify
+   *  disabled it for repeated delivery failures. */
+  async enableOrganizationHook(hookId: string): Promise<void> {
+    await this.request(`/organizations/hooks/${hookId}/enable`, { method: "POST" });
   }
 
   /** GET /dns_zones — the Netlify-managed DNS zones this token can see. */

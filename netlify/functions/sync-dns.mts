@@ -1,32 +1,22 @@
-// Scheduled function that keeps team sites' custom domains in sync with their names:
-//   - NEW site      -> assign {site.name}.{BASE_DOMAIN} and wire up DNS
-//   - RENAMED site  -> move the custom domain to the new name, re-wire DNS,
-//                      delete the stale records
-//   - ENFORCEMENT   -> inject a forced 301 (_redirects) so {name}.netlify.app
-//                      redirects to the custom domain; re-applied whenever the
-//                      site publishes a new deploy that lacks the rule
+// Daily reconcile. The organization webhook receiver (org-hooks-background)
+// handles sites as they are created and published; this run is the safety net
+// for anything it missed (a delivery Netlify gave up on, a rename made without
+// a deploy, a disabled hook) and the seed pass for sites that predate the tool.
 //
-// Detection is poll-and-diff: Netlify has no site created/renamed/deployed
-// webhooks here, so we list all sites every run and compare against the
-// processed_sites table (Netlify DB).
+// Detection is poll-and-diff: list every site on the team and compare against
+// the processed_sites table in Netlify DB.
 
-import { createHash } from "node:crypto";
 import type { Config } from "@netlify/functions";
 import { NetlifyApi } from "../../lib/netlify-api";
-import { classifySites, deriveDomain, pickZone } from "../../lib/plan";
-import { buildRedirects } from "../../lib/redirects";
-import {
-  getProcessed,
-  hasSeeded,
-  markProcessed,
-  markRedirect,
-  markSeeded,
-} from "../../lib/db";
+import { classifySites, pickZone } from "../../lib/plan";
+import { assignDomain, enforceRedirect, resyncRename } from "../../lib/actions";
+import { getProcessed, hasSeeded, markProcessedIfAbsent, markSeeded } from "../../lib/db";
 
 export default async (): Promise<void> => {
   const token = Netlify.env.get("NETLIFY_API_TOKEN");
   const accountSlug = Netlify.env.get("NETLIFY_ACCOUNT_SLUG");
   const baseDomain = Netlify.env.get("BASE_DOMAIN");
+  const organizationId = Netlify.env.get("NETLIFY_ORGANIZATION_ID");
   // Catch-up guard: a site OLDER than this that shows up as unseen was created
   // while the tool was down (or before install) — seed it, don't domain-ify it.
   const maxAgeMinutes = Number(Netlify.env.get("MAX_SITE_AGE_MINUTES") ?? "1440");
@@ -50,10 +40,11 @@ export default async (): Promise<void> => {
   const sites = await api.listSites(accountSlug);
 
   // First run: record every existing site as already-handled. We do NOT backfill
-  // domains onto sites that predate this tool.
+  // domains onto sites that predate this tool, and we never overwrite a row the
+  // webhook receiver already wrote.
   if (!(await hasSeeded())) {
     for (const s of sites) {
-      await markProcessed(s.id, s.name, s.custom_domain ?? null, "seeded");
+      await markProcessedIfAbsent(s.id, s.name, s.custom_domain ?? null, "seeded");
     }
     await markSeeded();
     console.log(`First run: seeded ${sites.length} existing site(s); none modified.`);
@@ -72,7 +63,7 @@ export default async (): Promise<void> => {
 
   // Sites created during downtime — too old to auto-domain. Seed them instead.
   for (const site of staleUnseen) {
-    await markProcessed(site.id, site.name, site.custom_domain ?? null, "seeded");
+    await markProcessedIfAbsent(site.id, site.name, site.custom_domain ?? null, "seeded");
     console.log(`Seeded stale-unseen site "${site.name}" (older than ${maxAgeMinutes}m window).`);
   }
 
@@ -80,17 +71,7 @@ export default async (): Promise<void> => {
 
   for (const site of newSites) {
     try {
-      // Never clobber a domain someone set deliberately.
-      if (site.custom_domain) {
-        await markProcessed(site.id, site.name, site.custom_domain, "skipped_existing_domain");
-        console.log(`Skip "${site.name}": already has custom domain ${site.custom_domain}`);
-        continue;
-      }
-      const customDomain = deriveDomain(site.name, baseDomain);
-      await api.setCustomDomain(site.id, customDomain);
-      await api.configureDns(site.id);
-      await markProcessed(site.id, site.name, customDomain, "assigned");
-      console.log(`Assigned ${customDomain} to "${site.name}" (${site.id}).`);
+      await assignDomain(api, site, baseDomain);
     } catch (err) {
       // Leave it unprocessed so the next run retries it.
       console.error(`Failed for "${site.name}" (${site.id}):`, err);
@@ -99,89 +80,43 @@ export default async (): Promise<void> => {
 
   for (const site of renamedSites) {
     const oldDomain = processed.get(site.id)!.customDomain;
-    const desired = deriveDomain(site.name, baseDomain);
     try {
-      await api.setCustomDomain(site.id, desired);
-      await api.configureDns(site.id);
-      // Best-effort: drop the previous subdomain's now-orphaned records.
-      let removed = 0;
-      if (oldDomain) {
-        try {
-          removed = await api.deleteRecordsForHostname(zone.id, oldDomain);
-        } catch (e) {
-          console.error(`Cleanup of stale records for ${oldDomain} failed:`, e);
-        }
-      }
-      // Only record success after the domain move so a failure retries next run.
-      // This also resets redirect state, so the new domain gets re-injected below.
-      await markProcessed(site.id, site.name, desired, "assigned");
-      console.log(
-        `Re-synced rename: ${oldDomain} -> ${desired} for "${site.name}" (${site.id}); removed ${removed} stale record(s).`,
-      );
+      await resyncRename(api, site, zone, oldDomain, baseDomain);
     } catch (err) {
       console.error(`Rename re-sync failed for "${site.name}" (${site.id}):`, err);
     }
   }
 
-  // ---- Redirect enforcement: {name}.netlify.app -> custom domain (301) ----
+  // Redirect enforcement: {name}.netlify.app -> custom domain (301).
   // Re-read state so sites assigned/renamed THIS run are evaluated too.
   const current = await getProcessed();
   for (const site of sites) {
     const rec = current.get(site.id);
-    if (!rec || rec.action !== "assigned" || !rec.customDomain) continue;
-
     const pub = site.published_deploy;
-    if (!pub?.id) continue; // nothing deployed yet — revisit once content exists
-    if (rec.redirectDeployId === pub.id) continue; // this deploy already evaluated
-
+    if (!rec || !pub?.id) continue; // nothing deployed yet — revisit once content exists
     try {
-      // Guard: a file-digest deploy carries static files only. Injecting onto a
-      // site with serverless functions would DROP them — skip those sites.
-      if ((pub.available_functions?.length ?? 0) > 0) {
-        await markRedirect(site.id, "skipped_functions", pub.id);
-        console.log(`Redirect skipped for "${site.name}": deploy has serverless functions.`);
-        continue;
-      }
-
-      // Copy the published deploy's file manifest, merge in our _redirects rule.
-      const files = await api.listSiteFiles(site.id);
-      const hasExisting = files.some((f) => f.path === "/_redirects");
-      const existingRaw = hasExisting ? await api.getFileRaw(site.id, "_redirects") : null;
-      const content = buildRedirects(existingRaw, site.name, rec.customDomain);
-
-      // Already enforced (e.g. our own injected deploy just published, or the
-      // owner kept the rule) — stamp it and move on without another deploy.
-      if (existingRaw !== null && existingRaw === content) {
-        await markRedirect(site.id, "injected", pub.id);
-        continue;
-      }
-
-      const sha = createHash("sha1").update(content).digest("hex");
-
-      const digest: Record<string, string> = {};
-      for (const f of files) digest[f.path] = f.sha;
-      digest["/_redirects"] = sha;
-
-      const deploy = await api.createFileDeploy(
-        site.id,
-        digest,
-        "auto-dns: enforce primary domain",
-      );
-      if (deploy.required.includes(sha)) {
-        await api.uploadDeployFile(deploy.id, "_redirects", content);
-      }
-      await markRedirect(site.id, "injected", deploy.id);
-      console.log(
-        `Injected netlify.app->custom-domain redirect for "${site.name}" (deploy ${deploy.id}).`,
-      );
+      await enforceRedirect(api, site, pub, rec);
     } catch (err) {
       console.error(`Redirect enforcement failed for "${site.name}" (${site.id}):`, err);
     }
   }
+
+  // Netlify disables a webhook after repeated delivery failures. Turn ours back on.
+  if (organizationId) {
+    try {
+      const hooks = await api.listOrganizationHooks(organizationId);
+      for (const hook of hooks.filter((h) => h.disabled)) {
+        await api.enableOrganizationHook(hook.id);
+        console.log(`Re-enabled disabled organization hook ${hook.id} (${hook.event}).`);
+      }
+    } catch (err) {
+      console.error("Could not check organization hooks:", err);
+    }
+  }
 };
 
-// Production default: every 15 minutes. For rapid testing, set "* * * * *"
-// (every minute — Netlify's minimum interval) and redeploy.
+// Daily at 03:00 UTC. The webhook receiver does the real-time work; this is the
+// safety net. For rapid testing set "* * * * *" (every minute) and redeploy.
 export const config: Config = {
-  schedule: "*/15 * * * *",
+  schedule: "0 3 * * *",
 };

@@ -53,6 +53,44 @@ export async function getProcessed(): Promise<Map<string, ProcessedRecord>> {
   );
 }
 
+/** One site's record, or null when we have never seen it. */
+export async function getProcessedOne(siteId: string): Promise<ProcessedRecord | null> {
+  const rows = await db
+    .select({
+      name: processedSites.name,
+      customDomain: processedSites.customDomain,
+      action: processedSites.action,
+      redirectDeployId: processedSites.redirectDeployId,
+      redirectState: processedSites.redirectState,
+    })
+    .from(processedSites)
+    .where(eq(processedSites.siteId, siteId))
+    .limit(1);
+  const r = rows[0];
+  if (!r) return null;
+  return {
+    name: r.name,
+    customDomain: r.customDomain,
+    action: r.action as SiteAction,
+    redirectDeployId: r.redirectDeployId,
+    redirectState: r.redirectState,
+  };
+}
+
+/** Record a site only if nothing is stored for it yet. The seed pass uses this
+ *  so it never overwrites a row the webhook receiver already wrote. */
+export async function markProcessedIfAbsent(
+  siteId: string,
+  name: string,
+  customDomain: string | null,
+  action: SiteAction,
+): Promise<void> {
+  await db
+    .insert(processedSites)
+    .values({ siteId, name, customDomain, action })
+    .onConflictDoNothing({ target: processedSites.siteId });
+}
+
 /** Insert a site's record, or update it in place (used for rename re-sync).
  *  Resets redirect state on update so a renamed site gets re-injected with a
  *  rule pointing at its new domain. */
