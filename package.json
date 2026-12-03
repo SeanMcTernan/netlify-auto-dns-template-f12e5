@@ -3,14 +3,15 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Scheduled Netlify function that auto-assigns custom domains to new sites on a team.",
+  "description": "Gives new sites on a Netlify team a custom domain, driven by organization webhooks with a daily reconcile.",
   "scripts": {
     "dev": "netlify dev",
     "deploy": "netlify deploy --prod",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "netlify database migrations apply",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "hooks:register": "node scripts/register-hooks.mjs"
   },
   "dependencies": {
     "@netlify/database": "^1.1.0",

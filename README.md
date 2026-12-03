@@ -1,7 +1,9 @@
 # Netlify Auto-DNS Template
 
-Watches a Netlify team for **newly created sites** and automatically gives each one a
-custom domain derived from its name — then keeps it that way.
+Gives every **newly created site** on a Netlify team a custom domain derived from its
+name — then keeps it that way. It listens for the organization's `site_created` and
+`site_published` webhooks and acts the moment a site appears, with a daily reconcile
+as the safety net.
 
 When someone deploys a site that Netlify names `custard.netlify.app`, this tool:
 
@@ -16,13 +18,14 @@ No manual steps, ever.
 
 [![Deploy to Netlify](https://www.netlify.com/img/deploy/button.svg)](https://app.netlify.com/start/deploy?repository=https://github.com/SeanMcTernan/netlify-auto-dns-template)
 
-The deploy flow prompts for **exactly three** environment variables:
+The deploy flow prompts for these environment variables:
 
 | Variable | What it is |
 |---|---|
 | `NETLIFY_API_TOKEN` | Personal access token with access to your team and its DNS zone. Create at **User settings → Applications → Personal access tokens**. ⚠️ **Choose a long expiration** — an expired token silently stops the tool (see Troubleshooting). |
 | `NETLIFY_ACCOUNT_SLUG` | Your team slug, from the team URL `app.netlify.com/teams/<slug>`. |
 | `BASE_DOMAIN` | Domain new sites are placed under, e.g. `vibecode.company.com`. Must be covered by a **Netlify-managed DNS zone** (see Prerequisites). |
+| `HOOK_SECRET` | Any long random string. It signs the organization webhooks so the receiver can tell they came from Netlify. You pass the same value when you register the hooks (see below). |
 
 The **database is provisioned and connected automatically** by Netlify DB on deploy —
 no connection string, nothing else to configure.
@@ -33,14 +36,57 @@ no connection string, nothing else to configure.
    must be a Netlify-managed DNS zone, or assigned domains would never resolve. The
    function checks this on startup and fails loudly if the zone is missing.
 2. A **Personal Access Token** for an account with access to the team and the zone.
+3. For webhook mode, the team must belong to a **Netlify organization** (Enterprise),
+   and the hooks must be registered with a token of an **Organization Owner**. Team
+   owners cannot create organization webhooks.
 
 Subdomain bases work too: `BASE_DOMAIN=staging.company.com` under a managed
 `company.com` zone gives new sites `name.staging.company.com`. If several managed
 zones match, the most specific one is used.
 
+## Register the organization webhooks
+
+After the first deploy, register the two hooks once. Use a personal access token
+that belongs to an **Organization Owner**; find the organization ID with
+`GET https://api.netlify.com/api/v1/organizations`.
+
+```bash
+NETLIFY_API_TOKEN=<org owner PAT> \
+NETLIFY_ORGANIZATION_ID=<organization id> \
+HOOK_URL=https://<this site>.netlify.app/.netlify/functions/org-hooks-background \
+HOOK_SECRET=<same value as the HOOK_SECRET env var> \
+npm run hooks:register
+```
+
+Re-running is safe: a URL already registered for an event is left alone, and a hook
+Netlify disabled is turned back on. Set `NETLIFY_ORGANIZATION_ID` on the site as well
+and the daily reconcile re-enables disabled hooks on its own.
+
 ## How it works
 
-A scheduled Netlify Function (default: **every 15 minutes**) reconciles the team:
+### Webhook mode (real time)
+
+`netlify/functions/org-hooks-background.mts` receives every organization event,
+verifies the `X-Webhook-Signature` header against the raw body, and ignores events
+for sites on other teams in the organization:
+
+| Event | Action |
+|---|---|
+| `site_created` for an unseen site | Assign `{name}.{BASE_DOMAIN}`, create DNS records |
+| `site_created` for a site older than `MAX_SITE_AGE_MINUTES` (a replayed delivery) | Seed as already-handled, no domain |
+| `site_published` for a site we assigned | Re-sync the domain if the site was renamed, then enforce the `.netlify.app` redirect on that deploy |
+| `site_published` for any other site | Ignored |
+
+It is a [Background Function](https://docs.netlify.com/build/functions/background-functions/),
+so Netlify gets its `202` at once and the work has up to 15 minutes. A delivery with a
+bad signature is logged and dropped. The `site_created` body includes the site's
+secrets, so the receiver never logs it.
+
+### Daily reconcile (safety net)
+
+A scheduled Netlify Function (default: **daily at 03:00 UTC**) still lists the team and
+compares it against `processed_sites`, which catches a delivery Netlify gave up on, a
+rename made without a deploy, and sites that predate the tool:
 
 | Situation | Action |
 |---|---|
@@ -50,8 +96,8 @@ A scheduled Netlify Function (default: **every 15 minutes**) reconciles the team
 | Assigned site's deploy lacks the redirect rule | Inject `_redirects` forcing `{name}.netlify.app` → 301 → custom domain |
 | Site already had a custom domain when found | Recorded and **never touched** |
 
-Detection is poll-and-diff against a `processed_sites` table in Netlify DB — the
-Netlify API has no site created/renamed webhooks. Each site is handled once per change.
+Both paths share one `processed_sites` table in Netlify DB, so each site is handled
+once per change whichever path sees it first.
 
 ### Redirect enforcement details
 
@@ -79,13 +125,16 @@ host-scoped rules and remain reachable.
 | `NETLIFY_API_TOKEN` | yes | — | PAT, Bearer auth |
 | `NETLIFY_ACCOUNT_SLUG` | yes | — | team to watch |
 | `BASE_DOMAIN` | yes | — | must be under a managed zone |
+| `HOOK_SECRET` | for webhooks | — | signature secret shared with the registered hooks |
+| `NETLIFY_ORGANIZATION_ID` | no | — | lets the daily reconcile re-enable a disabled hook |
 | `MAX_SITE_AGE_MINUTES` | no | `1440` | unseen sites older than this are seeded, not domain-ified |
 
 ## Schedule
 
 Set in [`netlify/functions/sync-dns.mts`](netlify/functions/sync-dns.mts):
-`export const config = { schedule: "*/15 * * * *" }`. For rapid testing use
-`"* * * * *"` (every minute — Netlify's minimum) and redeploy.
+`export const config = { schedule: "0 3 * * *" }`. With webhooks registered this is only
+a safety net. Without them, bring it back to `"*/15 * * * *"` and the tool behaves as it
+did before. For rapid testing use `"* * * * *"` (every minute — Netlify's minimum).
 
 ## Safety properties
 
@@ -114,6 +163,8 @@ deploys fail with "migration has been removed after being applied".
 
 | Symptom | Cause / fix |
 |---|---|
+| Logs: `Rejected organization webhook: signature did not verify.` | The hook was registered with a different `signature_secret` than the site's `HOOK_SECRET`. Re-register with `npm run hooks:register` after fixing the env var. |
+| New sites get no domain until the daily run | The hooks are missing or disabled. `npm run hooks:register` lists and re-enables them. |
 | Logs: `401 Unauthorized` on every run | **The PAT expired or was revoked.** Mint a new one, `netlify env:set NETLIFY_API_TOKEN <token>`. The tool self-heals next cycle; sites created during the outage are seeded (not domain-ified) per `MAX_SITE_AGE_MINUTES`. |
 | Logs: `No Netlify-managed DNS zone covers ...` | `BASE_DOMAIN` isn't under a zone in Netlify DNS. Delegate the domain (Team → Domains) or fix the env var. The tool makes no changes while this fails. |
 | New site got a domain but `https://` shows a cert warning briefly | Normal — Netlify provisions the certificate asynchronously after DNS is set. |
